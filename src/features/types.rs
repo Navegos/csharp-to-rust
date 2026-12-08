@@ -1,0 +1,133 @@
+use tree_sitter::Node;
+
+use crate::PrimitiveType;
+
+impl PrimitiveType {
+    pub(crate) fn rust(self) -> &'static str {
+        match self {
+            Self::I32 => "i32",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::Bool => "bool",
+        }
+    }
+}
+use crate::check::{concrete, location, node_text};
+
+pub(crate) fn expect_type(
+    actual: PrimitiveType,
+    expected: PrimitiveType,
+    node: Node,
+) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot use {} where {} is required at {}; implicit numeric conversions are not supported",
+            actual.csharp(),
+            expected.csharp(),
+            location(node)
+        ))
+    }
+}
+
+pub(crate) fn map_type(node: Node, source: &str) -> Result<PrimitiveType, String> {
+    let node = concrete(node);
+    match node.kind() {
+        "predefined_type" => match node_text(node, source) {
+            "int" => Ok(PrimitiveType::I32),
+            "float" => Ok(PrimitiveType::F32),
+            "double" => Ok(PrimitiveType::F64),
+            "bool" => Ok(PrimitiveType::Bool),
+            "void" => Err(format!(
+                "void return types are not supported at {}",
+                location(node)
+            )),
+            other => Err(format!(
+                "unsupported type '{other}' at {}; expected int, float, double, or bool",
+                location(node)
+            )),
+        },
+        "array_type" => Err(format!("arrays are not supported at {}", location(node))),
+        _ => Err(format!(
+            "unsupported type '{}' at {}; expected int, float, double, or bool",
+            node_text(node, source).trim(),
+            location(node)
+        )),
+    }
+}
+
+use super::{Feature, accept, invalid, reject, row};
+
+pub(crate) const ROWS: &[Feature] = &[
+    row(
+        "primitive types",
+        "`int`, `float`, `double`, and `bool`.",
+        &[],
+        &[
+            accept("public class Box { public static int Id(int value) { return value + 1; } }"),
+            accept(
+                "public class Box { public static float Scale(float value) { return value + 2.0f; } }",
+            ),
+            accept(
+                "public class Box { public static double Half(double value) { return value / 2.0; } }",
+            ),
+            accept("public class Box { public static bool Yes(bool value) { return true; } }"),
+            invalid("public class Box { public static int Id(bool value) { return value; } }"),
+        ],
+    ),
+    row(
+        "void methods",
+        "A `void` return type is refused.",
+        &[],
+        &[reject(
+            "public class Box { public static void Run() { return; } }",
+        )],
+    ),
+    row(
+        "implicit numeric conversions",
+        "An `int` is not converted to `float` or `double` implicitly.",
+        &[],
+        &[reject(
+            "public class Box { public static float Id(int value) { return value; } }",
+        )],
+    ),
+    row(
+        "arrays",
+        "An array type such as `int[]` is refused.",
+        &[],
+        &[reject(
+            "public class Box { public static int First(int[] value) { return 1; } }",
+        )],
+    ),
+    row(
+        "interfaces",
+        "An interface declaration is refused.",
+        &[],
+        &[reject("public interface IBox { int Id(); }")],
+    ),
+    row(
+        "generics",
+        "A generic class is refused.",
+        &[],
+        &[reject(
+            "public class Box<T> { public static int Id(int value) { return value; } }",
+        )],
+    ),
+    row(
+        "strings",
+        "The `string` type is refused.",
+        &[],
+        &[reject(
+            "public class Box { public static string Name(string value) { return value; } }",
+        )],
+    ),
+    row(
+        "collections",
+        "A constructed collection type such as `List<int>` is refused.",
+        &[],
+        &[reject(
+            "public class Box { public static int First(System.Collections.Generic.List<int> value) { return 1; } }",
+        )],
+    ),
+];

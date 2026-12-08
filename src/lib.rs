@@ -45,6 +45,8 @@
 
 mod check;
 mod emit;
+#[doc(hidden)]
+pub mod features;
 pub mod ir;
 
 /// Why transpilation failed.

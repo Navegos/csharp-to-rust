@@ -1,0 +1,250 @@
+const WEIGHTED_SUM: &str = "\
+pub fn weighted_sum(a: f32, b: f32, weight: f32) -> f32 {
+    let weighted: f32 = a * weight;
+    return weighted + b;
+}
+";
+
+#[test]
+fn transpiles_local_variable() {
+    let source = include_str!("../../examples/weighted_sum.cs");
+    let method = csharp_to_rust::transpile_method(source).unwrap();
+    assert_eq!(method.rust_name, "weighted_sum");
+    assert_eq!(method.attributes, vec!["GpuKernel".to_string()]);
+    assert_eq!(method.parameters.len(), 3);
+    assert!(
+        method
+            .parameters
+            .iter()
+            .all(|parameter| parameter.primitive_type == csharp_to_rust::PrimitiveType::F32)
+    );
+    assert_eq!(method.rust_source, WEIGHTED_SUM);
+    super::assert_compiles("weighted_sum", &method.rust_source);
+}
+
+#[test]
+fn transpiles_reassignment_uninitialized_locals_and_updates() {
+    let set = super::transpile(
+        "public class Box { public static int Set(int value) { value = value + 1; return value; } }",
+    )
+    .unwrap();
+    assert_eq!(
+        set,
+        "pub fn set(mut value: i32) -> i32 {\n    value = i32::wrapping_add(value, 1);\n    return value;\n}\n"
+    );
+    super::assert_runs("set_value", &set, "assert_eq!(set(4), 5);");
+
+    let make = super::transpile(
+        "public class Box { public static int Make() { int count; count = 1; return count; } }",
+    )
+    .unwrap();
+    assert_eq!(
+        make,
+        "pub fn make() -> i32 {\n    let count: i32;\n    count = 1;\n    return count;\n}\n"
+    );
+
+    let branches = super::transpile(
+        r#"
+        public class Box {
+            public static int Pick(bool flag) {
+                int count;
+                if (flag) {
+                    count = 2;
+                } else {
+                    count = 4;
+                }
+                return count;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(
+        branches.contains("let count: i32;"),
+        "a single assignment on each path does not need mut: {branches}"
+    );
+    super::assert_runs(
+        "pick_count",
+        &branches,
+        "assert_eq!(pick(true), 2); assert_eq!(pick(false), 4);",
+    );
+
+    let early = super::transpile(
+        r#"
+        public class Box {
+            public static int Early(bool flag) {
+                int count;
+                if (flag) {
+                    count = 3;
+                } else {
+                    return 8;
+                }
+                return count;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    super::assert_runs(
+        "early_assign",
+        &early,
+        "assert_eq!(early(true), 3); assert_eq!(early(false), 8);",
+    );
+
+    let take = super::transpile(
+        r#"
+        public class Box {
+            public static int Take(bool flag) {
+                int value;
+                if (flag && (value = 7) > 0) {
+                    return value;
+                }
+                return 0;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let or_else = super::transpile(
+        r#"
+        public class Box {
+            public static int OrElse(bool flag) {
+                int value;
+                if (flag || (value = 4) == 0) {
+                    return 1;
+                }
+                return value;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let not_and = super::transpile(
+        r#"
+        public class Box {
+            public static int NotAnd(bool flag) {
+                int value;
+                if (!(flag && (value = 5) > 0)) {
+                    return 0;
+                }
+                return value;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let logic = format!("{take}{or_else}{not_and}");
+    super::assert_runs(
+        "assign_in_condition",
+        &logic,
+        r#"
+        assert_eq!(take(true), 7);
+        assert_eq!(take(false), 0);
+        assert_eq!(or_else(true), 1);
+        assert_eq!(or_else(false), 4);
+        assert_eq!(not_and(true), 5);
+        assert_eq!(not_and(false), 0);
+        "#,
+    );
+
+    let updates = [
+        "public static int Post(int value) { return value++ + value++; }",
+        "public static int Pre(int value) { return ++value + ++value; }",
+        "public static float Step(float value) { value++; return ++value; }",
+        "public static double Down(double value) { value--; return value; }",
+        "public static int Previous(int previous) { return previous++; }",
+        "public static bool Wrap(int max, int min) { int high = max; high++; int low = min; low--; return high == min && low == max; }",
+    ]
+    .into_iter()
+    .map(|method| {
+        super::transpile(&format!("public class Box {{ {method} }}")).unwrap()
+    })
+    .collect::<String>();
+    assert!(
+        updates.contains("let previous_ = previous;"),
+        "postfix of a variable named previous needs another temporary: {updates}"
+    );
+    super::assert_runs(
+        "updates",
+        &updates,
+        r#"
+        assert_eq!(post(1), 3);
+        assert_eq!(pre(1), 5);
+        assert_eq!(step(1.5), 3.5);
+        assert_eq!(down(4.25), 3.25);
+        assert_eq!(previous(9), 9);
+        assert!(wrap(i32::MAX, i32::MIN));
+        "#,
+    );
+
+    let chain = super::transpile(
+        r#"
+        public class Box {
+            public static int Chain() {
+                int x;
+                int y;
+                x = y = 4;
+                return x + y;
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        chain,
+        "\
+pub fn chain() -> i32 {
+    let x: i32;
+    let y: i32;
+    x = { y = 4; y };
+    return i32::wrapping_add(x, y);
+}
+"
+    );
+    super::assert_runs("chain_assign", &chain, "assert_eq!(chain(), 8);");
+}
+
+#[test]
+fn rejects_unassigned_reads_and_unsupported_updates() {
+    for (body, message) in [
+        (
+            "int count; return count;",
+            "local 'count' is read before it is assigned",
+        ),
+        (
+            "int count; if (flag) { count = 1; } return count;",
+            "local 'count' is not assigned on every path",
+        ),
+        (
+            "int count; if (true) { count = 1; } return count;",
+            "local 'count' is not assigned on every path",
+        ),
+        (
+            "int count; count++; return count;",
+            "local 'count' is read before it is assigned",
+        ),
+        (
+            "int count; count += 1; return count;",
+            "compound assignment",
+        ),
+        (
+            "bool ready = true; ++ready; return value;",
+            "cannot apply '++' to bool",
+        ),
+        (
+            "value = 1.5f; return value;",
+            "cannot use float where int is required",
+        ),
+        ("value.Length = 1; return value;", "member access"),
+        (
+            "1++; return 1;",
+            "increment or decrement requires a parameter or local",
+        ),
+    ] {
+        let source = format!(
+            "public class Box {{ public static int Check(int value, bool flag) {{ {body} }} }}"
+        );
+        let error = super::transpile(&source).unwrap_err();
+        assert!(error.contains(message), "{body}: {error}");
+    }
+}

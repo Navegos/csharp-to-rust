@@ -1,0 +1,471 @@
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use tree_sitter::Node;
+
+use crate::PrimitiveType;
+use crate::check::{
+    Flow, Scope, check_expression, check_statements, location, node_text, only_significant_child,
+    significant_children,
+};
+use crate::features::attributes::method_attributes;
+use crate::features::names::rust_name;
+use crate::features::types::{expect_type, map_type};
+use crate::features::variables::apply_mutability;
+use crate::ir::{Method, Parameter, Statement};
+
+pub(crate) fn single_class(root: Node) -> Result<Node, String> {
+    let mut classes = Vec::new();
+    for child in significant_children(root) {
+        match child.kind() {
+            "class_declaration" => classes.push(child),
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                return Err(
+                    "namespaces are not supported; pass one class with one public static method"
+                        .to_string(),
+                );
+            }
+            "using_directive" => {
+                return Err(
+                    "using directives are not supported; pass one class with one public static method"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "unsupported top-level item '{other}' at {}",
+                    location(child)
+                ));
+            }
+        }
+    }
+
+    match classes.as_slice() {
+        [class] => {
+            reject_extra_class_syntax(*class)?;
+            Ok(*class)
+        }
+        [] => Err("expected one class with one public static method, found no class".to_string()),
+        _ => Err(format!("expected one class, found {}", classes.len())),
+    }
+}
+
+pub(crate) fn reject_extra_class_syntax(class: Node) -> Result<(), String> {
+    for child in significant_children(class) {
+        match child.kind() {
+            "modifier" | "identifier" | "declaration_list" => {}
+            "attribute_list" => {
+                return Err(format!(
+                    "attributes on classes are not supported at {}",
+                    location(child)
+                ));
+            }
+            "type_parameter_list" | "type_parameter_constraints_clause" => {
+                return Err(format!(
+                    "generic classes are not supported at {}",
+                    location(child)
+                ));
+            }
+            "base_list" => {
+                return Err(format!(
+                    "base classes are not supported at {}",
+                    location(child)
+                ));
+            }
+            "parameter_list" => {
+                return Err(format!(
+                    "primary constructors are not supported at {}",
+                    location(child)
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unsupported class syntax '{other}' at {}",
+                    location(child)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn single_method(class: Node) -> Result<Node, String> {
+    let body = class.child_by_field_name("body").ok_or_else(|| {
+        "expected one public static method, but the class has no body".to_string()
+    })?;
+
+    let mut methods = Vec::new();
+    for member in significant_children(body) {
+        match member.kind() {
+            "method_declaration" => methods.push(member),
+            other => {
+                return Err(format!(
+                    "unsupported member '{other}' at {}; only one method is supported",
+                    location(member)
+                ));
+            }
+        }
+    }
+
+    match methods.as_slice() {
+        [method] => Ok(*method),
+        _ => Err(format!(
+            "expected exactly one method, found {}",
+            methods.len()
+        )),
+    }
+}
+
+pub(crate) fn check_method(method: Node, source: &str) -> Result<Method, String> {
+    require_public_static(method, source)?;
+    reject_method_extras(method)?;
+
+    let attributes = method_attributes(method, source)?;
+    let return_type = map_type(
+        method
+            .child_by_field_name("returns")
+            .ok_or_else(|| "method is missing a return type".to_string())?,
+        source,
+    )?;
+    let csharp_name = node_text(
+        method
+            .child_by_field_name("name")
+            .ok_or_else(|| "method is missing a name".to_string())?,
+        source,
+    )
+    .to_string();
+    let rust_name = rust_name(&csharp_name, "method")?;
+    let mut scope = Scope::new();
+    let mut parameters = parameters(method, source, &mut scope)?;
+    let body = method_body(method)?;
+    let mut needs_mut = HashSet::new();
+    let mut flow = Flow::with_parameters(&scope);
+    let mut statements = if body.kind() == "arrow_expression_clause" {
+        check_expression_body(body, source, &scope, &mut needs_mut, return_type)?
+    } else {
+        let statements = check_statements(
+            body,
+            source,
+            &mut scope,
+            return_type,
+            &mut flow,
+            &mut needs_mut,
+        )?;
+        if !statements.iter().any(Statement::always_returns) {
+            return Err(format!(
+                "method does not return a value on every path at {}",
+                location(body)
+            ));
+        }
+        statements
+    };
+    for parameter in &mut parameters {
+        parameter.mutable = needs_mut.contains(&parameter.rust_name);
+    }
+    for statement in &mut statements {
+        apply_mutability(statement, &needs_mut);
+    }
+
+    Ok(Method {
+        csharp_name,
+        rust_name,
+        parameters,
+        return_type,
+        attributes,
+        body: statements,
+    })
+}
+
+pub(crate) fn method_body(method: Node) -> Result<Node, String> {
+    let body = method
+        .child_by_field_name("body")
+        .ok_or_else(|| "method must contain a body".to_string())?;
+    if body.kind() != "block" && body.kind() != "arrow_expression_clause" {
+        return Err(format!(
+            "unsupported method body '{}' at {}",
+            body.kind(),
+            location(body)
+        ));
+    }
+    Ok(body)
+}
+pub(crate) fn require_public_static(method: Node, source: &str) -> Result<(), String> {
+    let mut is_public = false;
+    let mut is_static = false;
+    for child in significant_children(method) {
+        if child.kind() != "modifier" {
+            continue;
+        }
+        match node_text(child, source) {
+            "public" => is_public = true,
+            "static" => is_static = true,
+            other => {
+                return Err(format!(
+                    "unsupported modifier '{other}' at {}",
+                    location(child)
+                ));
+            }
+        }
+    }
+    if is_public && is_static {
+        Ok(())
+    } else {
+        Err(format!(
+            "method must be public and static at {}",
+            location(method)
+        ))
+    }
+}
+
+pub(crate) fn reject_method_extras(method: Node) -> Result<(), String> {
+    for child in significant_children(method) {
+        match child.kind() {
+            "attribute_list"
+            | "modifier"
+            | "predefined_type"
+            | "identifier"
+            | "parameter_list"
+            | "block"
+            | "arrow_expression_clause"
+            | "type" => {}
+            "type_parameter_list" | "type_parameter_constraints_clause" => {
+                return Err(format!(
+                    "generic methods are not supported at {}",
+                    location(child)
+                ));
+            }
+            "explicit_interface_specifier" => {
+                return Err(format!(
+                    "explicit interface methods are not supported at {}",
+                    location(child)
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unsupported method syntax '{other}' at {}",
+                    location(child)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parameters<'src>(
+    method: Node,
+    source: &'src str,
+    scope: &mut Scope<'src>,
+) -> Result<Vec<Parameter>, String> {
+    let list = method
+        .child_by_field_name("parameters")
+        .ok_or_else(|| "method is missing a parameter list".to_string())?;
+
+    let mut parameters = Vec::new();
+    for child in significant_children(list) {
+        if child.kind() != "parameter" {
+            return Err(format!(
+                "unsupported parameter syntax '{}' at {}",
+                node_text(child, source).trim(),
+                location(child)
+            ));
+        }
+        parameters.push(parameter(child, source, scope)?);
+    }
+    Ok(parameters)
+}
+
+pub(crate) fn parameter<'src>(
+    node: Node,
+    source: &'src str,
+    scope: &mut Scope<'src>,
+) -> Result<Parameter, String> {
+    for child in significant_children(node) {
+        match child.kind() {
+            "type" | "predefined_type" | "identifier" | "array_type" | "nullable_type"
+            | "qualified_name" | "generic_name" | "tuple_type" | "pointer_type"
+            | "implicit_type" => {}
+            "modifier" => {
+                return Err(format!(
+                    "unsupported parameter modifier '{}' at {}",
+                    node_text(child, source),
+                    location(child)
+                ));
+            }
+            "attribute_list" => {
+                return Err(format!(
+                    "parameter attributes are not supported at {}",
+                    location(child)
+                ));
+            }
+            "expression" | "binary_expression" | "literal" | "integer_literal" | "real_literal"
+            | "boolean_literal" => {
+                return Err(format!(
+                    "default parameter values are not supported at {}",
+                    location(child)
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unsupported parameter syntax '{other}' at {}",
+                    location(child)
+                ));
+            }
+        }
+    }
+
+    let name_node = node
+        .child_by_field_name("name")
+        .ok_or_else(|| format!("parameter is missing a name at {}", location(node)))?;
+    let primitive_type = map_type(
+        node.child_by_field_name("type")
+            .ok_or_else(|| format!("parameter is missing a type at {}", location(node)))?,
+        source,
+    )?;
+    let csharp_name = node_text(name_node, source);
+    let rust_name = scope.declare(csharp_name, primitive_type, "parameter", name_node)?;
+    Ok(Parameter {
+        csharp_name: csharp_name.to_string(),
+        rust_name,
+        primitive_type,
+        mutable: false,
+    })
+}
+
+pub(crate) fn return_value(statement: Node) -> Result<Node, String> {
+    let mut cursor = statement.walk();
+    statement
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+        .ok_or_else(|| {
+            format!(
+                "return statement must include an expression at {}",
+                location(statement)
+            )
+        })
+}
+
+pub(crate) fn check_expression_body<'src>(
+    body: Node,
+    source: &'src str,
+    scope: &Scope<'src>,
+    needs_mut: &mut HashSet<String>,
+    return_type: PrimitiveType,
+) -> Result<Vec<Statement>, String> {
+    let expression = only_significant_child(body)?;
+    let checked = check_expression(
+        expression,
+        source,
+        scope,
+        Flow::with_parameters(scope),
+        needs_mut,
+    )?;
+    expect_type(checked.expr.ty, return_type, expression)?;
+    Ok(vec![Statement::Return(checked.expr)])
+}
+
+pub(crate) fn write_signature(method: &Method) -> String {
+    let mut out = format!("pub fn {}(", method.rust_name);
+    for (index, parameter) in method.parameters.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let binding = if parameter.mutable { "mut " } else { "" };
+        write!(
+            out,
+            "{binding}{}: {}",
+            parameter.rust_name,
+            parameter.primitive_type.rust()
+        )
+        .unwrap();
+    }
+    writeln!(out, ") -> {} {{", method.return_type.rust()).unwrap();
+    out
+}
+
+use super::{Feature, accept, reject, row};
+
+pub(crate) const ROWS: &[Feature] = &[
+    row(
+        "one public static method",
+        "The class is a C# wrapper and is not emitted.",
+        &[],
+        &[accept(
+            "public class Box { public static int Id(int value) { return value; } }",
+        )],
+    ),
+    row(
+        "expression-bodied methods",
+        "The expression is checked against the return type and emitted like a return.",
+        &[],
+        &[accept(
+            "public class Box { public static int Add(int a, int b) => a + b; }",
+        )],
+    ),
+    row(
+        "multiple methods",
+        "A class must contain exactly one method.",
+        &[],
+        &[reject(
+            "public class Box { public static int A(int value) { return value; } public static int B(int value) { return value; } }",
+        )],
+    ),
+    row(
+        "namespaces",
+        "A namespace around the class is refused.",
+        &[],
+        &[reject(
+            "namespace Example { public class Box { public static int Id(int value) { return value; } } }",
+        )],
+    ),
+    row(
+        "using directives",
+        "A `using` directive is refused.",
+        &[],
+        &[reject(
+            "using System; public class Box { public static int Id(int value) { return value; } }",
+        )],
+    ),
+    row(
+        "properties",
+        "A property is refused.",
+        &[],
+        &[reject(
+            "public class Box { public int Value { get; set; } }",
+        )],
+    ),
+    row(
+        "constructors",
+        "A constructor is refused.",
+        &[],
+        &[reject("public class Box { public Box(int value) { } }")],
+    ),
+    row(
+        "inheritance",
+        "A base class list is refused.",
+        &[],
+        &[reject(
+            "public class Box : System.Object { public static int Id() { return 1; } }",
+        )],
+    ),
+    row(
+        "async and await",
+        "`async` methods and `await` expressions are refused.",
+        &[],
+        &[
+            reject(
+                "public class Box { public static async System.Threading.Tasks.Task<int> Id(int value) { return value; } }",
+            ),
+            reject(
+                "public class Box { public static async System.Threading.Tasks.Task<int> Id(int value) { return await System.Threading.Tasks.Task.FromResult(value); } }",
+            ),
+        ],
+    ),
+    row(
+        "multiple source files",
+        "One source string must contain one class. A second class is refused.",
+        &[],
+        &[reject(
+            "public class A { public static int Id() { return 1; } } public class B { public static int Id() { return 2; } }",
+        )],
+    ),
+];

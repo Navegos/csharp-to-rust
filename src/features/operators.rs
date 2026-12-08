@@ -1,0 +1,469 @@
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use tree_sitter::Node;
+
+use crate::PrimitiveType;
+use crate::check::{
+    Checked, Flow, Scope, check_expression, join, location, node_text, only_significant_child,
+};
+use crate::emit::emit_expr;
+use crate::features::literals::{check_integer, checked_integer_constant};
+use crate::features::variables::check_update;
+use crate::ir::{BinaryOp, Expr, ExprKind, UnaryOp};
+
+pub(crate) fn check_binary<'src>(
+    node: Node,
+    source: &'src str,
+    scope: &Scope<'src>,
+    flow: Flow<'src>,
+    needs_mut: &mut HashSet<String>,
+) -> Result<Checked<'src>, String> {
+    use BinaryOp::*;
+
+    let token = node
+        .child_by_field_name("operator")
+        .map(|operator| node_text(operator, source))
+        .ok_or_else(|| {
+            format!(
+                "binary expression is missing an operator at {}",
+                location(node)
+            )
+        })?;
+    let operator = match token {
+        "+" => Add,
+        "-" => Subtract,
+        "*" => Multiply,
+        "/" => Divide,
+        "<" => Less,
+        "<=" => LessEqual,
+        ">" => Greater,
+        ">=" => GreaterEqual,
+        "==" => Equal,
+        "!=" => NotEqual,
+        "&&" => And,
+        "||" => Or,
+        _ => {
+            return Err(format!(
+                "unsupported operator '{token}' at {}",
+                location(node)
+            ));
+        }
+    };
+    let left_node = node.child_by_field_name("left").ok_or_else(|| {
+        format!(
+            "binary expression is missing its left operand at {}",
+            location(node)
+        )
+    })?;
+    let right_node = node.child_by_field_name("right").ok_or_else(|| {
+        format!(
+            "binary expression is missing its right operand at {}",
+            location(node)
+        )
+    })?;
+    let left = check_expression(left_node, source, scope, flow, needs_mut)?;
+    // `&&` evaluates the right operand only when the left is true, and `||`
+    // only when the left is false. Other operators evaluate both.
+    let right_flow = match operator {
+        And => left.when_true.clone(),
+        Or => left.when_false.clone(),
+        _ => left.after(),
+    };
+    let right = check_expression(right_node, source, scope, right_flow, needs_mut)?;
+    let ty = binary_type(operator, token, left.expr.ty, right.expr.ty, node)?;
+
+    let (when_true, when_false) = match operator {
+        And => (
+            right.when_true.clone(),
+            join(&left.when_false, &right.when_false),
+        ),
+        Or => (
+            join(&left.when_true, &right.when_true),
+            right.when_false.clone(),
+        ),
+        _ => {
+            let after = right.after();
+            (after.clone(), after)
+        }
+    };
+
+    if ty == PrimitiveType::I32
+        && let (Some(left_value), Some(right_value)) =
+            (left.expr.constant_integer(), right.expr.constant_integer())
+    {
+        let value = match operator {
+            Add => left_value.checked_add(right_value),
+            Subtract => left_value.checked_sub(right_value),
+            Multiply => left_value.checked_mul(right_value),
+            Divide if right_value == 0 => {
+                return Err(format!(
+                    "division by zero in constant expression at {}",
+                    location(node)
+                ));
+            }
+            Divide => left_value.checked_div(right_value),
+            _ => unreachable!("only arithmetic returns int"),
+        };
+        let expr = checked_integer_constant(value, node)?;
+        return Ok(Checked {
+            expr,
+            when_true,
+            when_false,
+        });
+    }
+
+    Ok(Checked {
+        expr: Expr {
+            kind: ExprKind::Binary(operator, Box::new(left.expr), Box::new(right.expr)),
+            ty,
+        },
+        when_true,
+        when_false,
+    })
+}
+
+pub(crate) fn binary_type(
+    operator: BinaryOp,
+    token: &str,
+    left: PrimitiveType,
+    right: PrimitiveType,
+    node: Node,
+) -> Result<PrimitiveType, String> {
+    use BinaryOp::*;
+
+    if left != right {
+        return Err(format!(
+            "cannot apply '{token}' to {} and {} at {}; implicit numeric conversions are not supported",
+            left.csharp(),
+            right.csharp(),
+            location(node)
+        ));
+    }
+
+    match operator {
+        Add | Subtract | Multiply | Divide if left.is_numeric() => Ok(left),
+        Less | LessEqual | Greater | GreaterEqual if left.is_numeric() => Ok(PrimitiveType::Bool),
+        Equal | NotEqual => Ok(PrimitiveType::Bool),
+        And | Or if left == PrimitiveType::Bool => Ok(PrimitiveType::Bool),
+        _ => Err(format!(
+            "cannot apply '{token}' to {} at {}",
+            left.csharp(),
+            location(node)
+        )),
+    }
+}
+
+pub(crate) fn check_prefix<'src>(
+    node: Node,
+    source: &'src str,
+    scope: &Scope<'src>,
+    flow: Flow<'src>,
+    needs_mut: &mut HashSet<String>,
+) -> Result<Checked<'src>, String> {
+    let token = prefix_operator(node, source)?;
+    match token {
+        "++" => check_update(node, source, scope, flow, needs_mut, true, true),
+        "--" => check_update(node, source, scope, flow, needs_mut, true, false),
+        "-" | "!" => check_prefix_operator(node, source, scope, flow, needs_mut, token),
+        _ => Err(format!(
+            "unsupported unary operator '{token}' at {}",
+            location(node)
+        )),
+    }
+}
+
+pub(crate) fn check_prefix_operator<'src>(
+    node: Node,
+    source: &'src str,
+    scope: &Scope<'src>,
+    flow: Flow<'src>,
+    needs_mut: &mut HashSet<String>,
+    token: &str,
+) -> Result<Checked<'src>, String> {
+    let operator = if token == "-" {
+        UnaryOp::Negate
+    } else {
+        UnaryOp::Not
+    };
+    let operand = only_significant_child(node)?;
+    // An immediately negated literal can spell int.MinValue without using a wider type.
+    if matches!(operator, UnaryOp::Negate) && operand.kind() == "integer_literal" {
+        return check_integer(operand, source, true).map(|expr| Checked::value(expr, flow));
+    }
+
+    let operand = check_expression(operand, source, scope, flow, needs_mut)?;
+    match operator {
+        UnaryOp::Negate if operand.expr.ty.is_numeric() => {
+            if let Some(value) = operand.expr.constant_integer() {
+                let expr = checked_integer_constant(value.checked_neg(), node)?;
+                return Ok(Checked {
+                    expr,
+                    when_true: operand.when_true,
+                    when_false: operand.when_false,
+                });
+            }
+        }
+        UnaryOp::Not if operand.expr.ty == PrimitiveType::Bool => {
+            return Ok(Checked {
+                expr: Expr {
+                    ty: operand.expr.ty,
+                    kind: ExprKind::Unary(operator, Box::new(operand.expr)),
+                },
+                when_true: operand.when_false,
+                when_false: operand.when_true,
+            });
+        }
+        _ => {
+            return Err(format!(
+                "cannot apply '{token}' to {} at {}",
+                operand.expr.ty.csharp(),
+                location(node)
+            ));
+        }
+    }
+    let after = operand.after();
+    Ok(Checked::value(
+        Expr {
+            ty: operand.expr.ty,
+            kind: ExprKind::Unary(operator, Box::new(operand.expr)),
+        },
+        after,
+    ))
+}
+
+pub(crate) fn check_postfix<'src>(
+    node: Node,
+    source: &'src str,
+    scope: &Scope<'src>,
+    flow: Flow<'src>,
+    needs_mut: &mut HashSet<String>,
+) -> Result<Checked<'src>, String> {
+    let token = prefix_operator(node, source)?;
+    match token {
+        "++" => check_update(node, source, scope, flow, needs_mut, false, true),
+        "--" => check_update(node, source, scope, flow, needs_mut, false, false),
+        "!" => Err(format!(
+            "null-forgiving expressions are not supported at {}",
+            location(node)
+        )),
+        _ => Err(format!(
+            "unsupported unary operator '{token}' at {}",
+            location(node)
+        )),
+    }
+}
+pub(crate) fn prefix_operator<'a>(node: Node<'a>, source: &'a str) -> Result<&'a str, String> {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.is_named() || child.is_extra() {
+            continue;
+        }
+        let text = node_text(child, source);
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    Err(format!(
+        "unary expression is missing an operator at {}",
+        location(node)
+    ))
+}
+
+pub(crate) fn emit_unary(operator: UnaryOp, operand: &Expr, ty: PrimitiveType, out: &mut String) {
+    if operator == UnaryOp::Negate && ty == PrimitiveType::I32 {
+        out.push_str("i32::wrapping_neg(");
+        emit_argument(operand, out);
+        out.push(')');
+        return;
+    }
+    out.push(match operator {
+        UnaryOp::Negate => '-',
+        UnaryOp::Not => '!',
+    });
+    if matches!(operand.kind, ExprKind::Unary(..)) {
+        emit_group(operand, out);
+    } else {
+        emit_expr(operand, out);
+    }
+}
+
+pub(crate) fn emit_binary(
+    operator: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    ty: PrimitiveType,
+    out: &mut String,
+) {
+    use BinaryOp::*;
+
+    let integer_method = match (ty, operator) {
+        (PrimitiveType::I32, Add) => "wrapping_add",
+        (PrimitiveType::I32, Subtract) => "wrapping_sub",
+        (PrimitiveType::I32, Multiply) => "wrapping_mul",
+        (PrimitiveType::I32, Divide) => "checked_div",
+        _ => {
+            emit_infix_operand(operator, left, out);
+            write!(out, " {} ", operator.token()).unwrap();
+            emit_infix_operand(operator, right, out);
+            return;
+        }
+    };
+    write!(out, "i32::{integer_method}(").unwrap();
+    emit_argument(left, out);
+    out.push_str(", ");
+    emit_argument(right, out);
+    out.push(')');
+    if matches!(operator, Divide) {
+        // C# runtime division can fail even when the divisor is a literal.
+        out.push_str(".expect(\"C# integer division by zero or overflow\")");
+    }
+}
+
+fn emit_argument(mut expr: &Expr, out: &mut String) {
+    // The call delimits the argument, so its outer source parentheses are redundant.
+    while let ExprKind::Group(inner) = &expr.kind {
+        expr = inner;
+    }
+    emit_expr(expr, out);
+}
+
+fn emit_infix_operand(parent: BinaryOp, operand: &Expr, out: &mut String) {
+    if parent.is_comparison()
+        && matches!(operand.kind, ExprKind::Binary(child, ..) if child.is_comparison())
+    {
+        emit_group(operand, out);
+    } else {
+        emit_expr(operand, out);
+    }
+}
+
+pub(crate) fn emit_group(expr: &Expr, out: &mut String) {
+    out.push('(');
+    emit_expr(expr, out);
+    out.push(')');
+}
+
+impl BinaryOp {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+            Self::Divide => "/",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+            Self::Equal => "==",
+            Self::NotEqual => "!=",
+            Self::And => "&&",
+            Self::Or => "||",
+        }
+    }
+
+    fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Less
+                | Self::LessEqual
+                | Self::Greater
+                | Self::GreaterEqual
+                | Self::Equal
+                | Self::NotEqual
+        )
+    }
+}
+
+use super::{Feature, accept, reject, row};
+
+pub(crate) const ROWS: &[Feature] = &[
+    row(
+        "parentheses",
+        "Parentheses in the C# source are kept in the Rust.",
+        &[],
+        &[accept(
+            "public class Box { public static float Compute(float a, float b, float c) { return (a + b) * c; } }",
+        )],
+    ),
+    row(
+        "arithmetic and comparison operators",
+        "`+`, `-`, `*`, `/`, `<`, `<=`, `>`, `>=`, `==`, and `!=` on matching supported primitive types. Runtime `int` arithmetic wraps; integer constant arithmetic is checked. Integer division by zero or overflow panics in Rust.",
+        &[],
+        &[accept(
+            "public class Box { public static bool Check(int a, int b) { return a + 1 > b - 1 && a * 1 >= b / 1 && a < b && a <= b && a == b && a != b; } }",
+        )],
+    ),
+    row(
+        "boolean && and ||",
+        "The right operand of `&&` and `||` is checked only on the path that evaluates it.",
+        &[],
+        &[accept(
+            "public class Box { public static bool Check(bool a, bool b) { return a && b || a || b; } }",
+        )],
+    ),
+    row(
+        "unary ! and -",
+        "Boolean negation and arithmetic negation.",
+        &[],
+        &[accept(
+            "public class Box { public static int Check(int value, bool flag) { if (!flag) { return -value; } return value; } }",
+        )],
+    ),
+    row(
+        "method calls",
+        "Calling a method is refused.",
+        &["invocation_expression"],
+        &[reject(
+            "public class Box { public static int Call(int value) { return System.Math.Abs(value); } }",
+        )],
+    ),
+    row(
+        "member access",
+        "Reading or writing a member through `.` is refused.",
+        &["member_access_expression"],
+        &[reject(
+            "public class Box { public static int Max() { return int.MaxValue; } }",
+        )],
+    ),
+    row(
+        "indexing",
+        "An element access such as `value[0]` is refused.",
+        &["element_access_expression"],
+        &[reject(
+            "public class Box { public static int First(int value) { return (new int[] { value })[0]; } }",
+        )],
+    ),
+    row(
+        "casts",
+        "A cast expression is refused.",
+        &["cast_expression"],
+        &[reject(
+            "public class Box { public static int Id(float value) { return (int)value; } }",
+        )],
+    ),
+    row(
+        "conditional expressions",
+        "The `? :` operator is refused.",
+        &["conditional_expression"],
+        &[reject(
+            "public class Box { public static int Id(bool flag) { return flag ? 1 : 0; } }",
+        )],
+    ),
+    row(
+        "lambdas",
+        "A lambda expression is refused.",
+        &[],
+        &[reject(
+            "public class Box { public static int Id(int value) { return ((System.Func<int, int>)(x => x))(value); } }",
+        )],
+    ),
+    row(
+        "LINQ",
+        "A query expression is refused.",
+        &[],
+        &[reject(
+            "using System.Linq; public class Box { public static System.Collections.Generic.IEnumerable<int> Id(int[] values) { return from int x in values select x; } }",
+        )],
+    ),
+];
